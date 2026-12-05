@@ -1,13 +1,18 @@
 import { supabaseAdmin } from './supabase';
 import { logSystemEvent } from './logger';
+import { getCasablancaWorkDate } from './time';
 
 export async function resetAndSeedDemo() {
-    // مسح البيانات القديمة بالترتيب
-    await supabaseAdmin.from('work_sessions').delete().neq('id', '00000000-0000-0000-0000-000000000000');
-    await supabaseAdmin.from('tasks').delete().neq('id', '00000000-0000-0000-0000-000000000000');
-    await supabaseAdmin.from('daily_reports').delete().neq('id', '00000000-0000-0000-0000-000000000000');
-    await supabaseAdmin.from('system_logs').delete().neq('id', '00000000-0000-0000-0000-000000000000');
-    await supabaseAdmin.from('users').delete().neq('id', '00000000-0000-0000-0000-000000000000');
+    const tables = ['work_sessions', 'tasks', 'daily_reports', 'system_logs', 'users'] as const;
+    for (const table of tables) {
+        const { error } = await supabaseAdmin
+            .from(table)
+            .delete()
+            .neq('id', '00000000-0000-0000-0000-000000000000');
+        if (error) {
+            throw new Error(`Seed cleanup error (${table}): ${error.message}`);
+        }
+    }
 
     // إنشاء المستخدمين الخمسة (الأدوار)
     const { data: users, error: usersErr } = await supabaseAdmin
@@ -28,12 +33,14 @@ export async function resetAndSeedDemo() {
     const techStd = users.find((u) => u.role === 'TECH_STANDARD')!;
     const techGc = users.find((u) => u.role === 'TECH_GENIE_CIVIL')!;
 
+    const workDate = getCasablancaWorkDate();
+
     // إنشاء تقارير اليوم لكل تقني
     const { data: reports, error: repErr } = await supabaseAdmin
         .from('daily_reports')
         .insert([
-            { technicien_id: techStd.id, status: 'OPEN' },
-            { technicien_id: techGc.id, status: 'OPEN' },
+            { technicien_id: techStd.id, work_date: workDate, status: 'OPEN' },
+            { technicien_id: techGc.id, work_date: workDate, status: 'OPEN' },
         ])
         .select();
 

@@ -1,15 +1,17 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { randomBytes } from 'crypto';
 import { supabaseAdmin } from '@/lib/supabase';
-import { calculateTaskMetrics, WorkSession } from '@/lib/time';
+import { calculateTaskMetrics, getCasablancaWorkDate, WorkSession } from '@/lib/time';
 import { logSystemEvent } from '@/lib/logger';
 import { resetAndSeedDemo } from '@/lib/seed';
+import { getVerifiedDemoActor } from '@/lib/demo-auth';
 
 export async function GET() {
     try {
         const [{ data: users, error: uErr }, { data: reports, error: rErr }, { data: tasks, error: tErr }, { data: sessions, error: sErr }, { data: logs, error: lErr }] =
             await Promise.all([
                 supabaseAdmin.from('users').select('*').order('created_at', { ascending: true }),
-                supabaseAdmin.from('daily_reports').select('*').order('created_at', { ascending: false }),
+                supabaseAdmin.from('daily_reports').select('*').order('work_date', { ascending: false }).order('created_at', { ascending: false }),
                 supabaseAdmin.from('tasks').select('*').order('created_at', { ascending: false }),
                 supabaseAdmin.from('work_sessions').select('*').order('started_at', { ascending: true }),
                 supabaseAdmin.from('system_logs').select('*').order('created_at', { ascending: false }).limit(50),
@@ -19,7 +21,6 @@ export async function GET() {
             throw new Error(uErr?.message || rErr?.message || tErr?.message || sErr?.message || lErr?.message);
         }
 
-        // إلا كانت قاعدة البيانات خاوية أول مرة، زرع بيانات الديمو تلقائياً
         if (!users || users.length === 0) {
             await resetAndSeedDemo();
             return GET();
@@ -50,50 +51,52 @@ export async function GET() {
             tasks: enrichedTasks,
             logs: logs || [],
             serverTime: new Date().toISOString(),
+            workDate: getCasablancaWorkDate(),
         });
     } catch (err: unknown) {
         const message = err instanceof Error ? err.message : 'Erreur chargement données';
         await logSystemEvent('ERROR', 'GET_STATE_FAILED', message);
-        return NextResponse.json({ error: message }, { status: 500 });
+        return NextResponse.json({ error: 'Impossible de charger les données du chantier.' }, { status: 500 });
     }
 }
 
 export async function POST(req: NextRequest) {
     try {
+        const actor = await getVerifiedDemoActor(req);
+        if (!['TECH_STANDARD', 'TECH_GENIE_CIVIL', 'ADMIN'].includes(actor.role)) {
+            return NextResponse.json({ error: 'Seuls les techniciens peuvent créer des tâches.' }, { status: 403 });
+        }
+
         const body = await req.json();
-        const { title, period, assignedTo, actorRole, idempotencyKey } = body;
+        const { title, period, assignedTo, idempotencyKey } = body;
 
         if (!title || typeof title !== 'string' || title.trim().length < 3) {
-            await logSystemEvent('WARN', 'TASK_CREATE_INVALID', 'Titre de tâche trop court ou manquant.', actorRole);
+            await logSystemEvent('WARN', 'TASK_CREATE_INVALID', 'Titre de tâche trop court ou manquant.', actor.role);
             return NextResponse.json({ error: 'Le titre de la tâche doit contenir au moins 3 caractères.' }, { status: 400 });
         }
 
         const cleanTitle = title.trim();
         const targetPeriod = period === 'APRES_PAUSE' ? 'APRES_PAUSE' : 'AVANT_PAUSE';
 
-        // 1. فحص Idempotency Key باش إلا تعاود نفس الطلب بالغلط ما يتكررش
-        if (idempotencyKey) {
-            const { data: existingByKey } = await supabaseAdmin
+        if (idempotencyKey && typeof idempotencyKey === 'string') {
+            const { data: existingByKey, error: idemErr } = await supabaseAdmin
                 .from('tasks')
                 .select('*')
                 .eq('idempotency_key', idempotencyKey)
                 .maybeSingle();
 
+            if (idemErr) {
+                return NextResponse.json({ error: 'Erreur lors de la vérification d’idempotence.' }, { status: 500 });
+            }
             if (existingByKey) {
                 return NextResponse.json({ task: existingByKey, idempotentReplay: true }, { status: 200 });
             }
         }
 
-        // تحديد التقني المستهدف
-        let techUser = null;
-        if (assignedTo) {
-            const { data } = await supabaseAdmin.from('users').select('*').eq('id', assignedTo).maybeSingle();
-            techUser = data;
-        } else if (actorRole === 'TECH_GENIE_CIVIL') {
-            const { data } = await supabaseAdmin.from('users').select('*').eq('role', 'TECH_GENIE_CIVIL').maybeSingle();
-            techUser = data;
-        } else {
-            const { data } = await supabaseAdmin.from('users').select('*').eq('role', 'TECH_STANDARD').maybeSingle();
+        let techUser = actor.user;
+        if (actor.role === 'ADMIN' && assignedTo) {
+            const { data, error } = await supabaseAdmin.from('users').select('*').eq('id', assignedTo).maybeSingle();
+            if (error) return NextResponse.json({ error: 'Erreur recherche technicien.' }, { status: 500 });
             techUser = data;
         }
 
@@ -101,70 +104,123 @@ export async function POST(req: NextRequest) {
             return NextResponse.json({ error: 'Technicien introuvable.' }, { status: 404 });
         }
 
-        // جلب أو إنشاء التقرير اليومي المفتوح ديال هاد التقني
-        let { data: report } = await supabaseAdmin
+        const workDate = getCasablancaWorkDate();
+
+        // Upsert safe on (technicien_id, work_date) to handle concurrent requests
+        const { error: upsertErr } = await supabaseAdmin
+            .from('daily_reports')
+            .upsert(
+                { technicien_id: techUser.id, work_date: workDate, status: 'OPEN' },
+                { onConflict: 'technicien_id,work_date', ignoreDuplicates: true }
+            );
+
+        if (upsertErr) {
+            await logSystemEvent('ERROR', 'REPORT_UPSERT_ERROR', upsertErr.message, actor.role);
+            return NextResponse.json({ error: 'Erreur lors de l’initialisation du rapport journalier.' }, { status: 500 });
+        }
+
+        const { data: report, error: repErr } = await supabaseAdmin
             .from('daily_reports')
             .select('*')
             .eq('technicien_id', techUser.id)
-            .order('created_at', { ascending: false })
-            .limit(1)
-            .maybeSingle();
+            .eq('work_date', workDate)
+            .single();
 
-        if (!report) {
-            const { data: createdReport, error: repErr } = await supabaseAdmin
-                .from('daily_reports')
-                .insert({ technicien_id: techUser.id, status: 'OPEN' })
-                .select()
-                .single();
-            if (repErr) throw new Error(repErr.message);
-            report = createdReport;
+        if (repErr || !report) {
+            return NextResponse.json({ error: 'Rapport journalier introuvable.' }, { status: 500 });
         }
 
         if (report.status === 'APPROVED') {
-            await logSystemEvent('WARN', 'TASK_CREATE_BLOCKED_APPROVED', `Tentative ajout tâche sur journée approuvée (${report.id})`, actorRole);
+            await logSystemEvent('WARN', 'TASK_CREATE_BLOCKED_APPROVED', `Tentative ajout tâche sur journée approuvée (${workDate})`, actor.role);
             return NextResponse.json({ error: 'La journée est déjà validée (APPROVED). Impossible d’ajouter une tâche.' }, { status: 409 });
         }
 
-        // 2. منع تكرار نفس المهمة فـ نفس التقرير اليومي
-        const { data: duplicateTask } = await supabaseAdmin
+        const { data: duplicateTask, error: dupErr } = await supabaseAdmin
             .from('tasks')
             .select('id, title')
             .eq('daily_report_id', report.id)
             .ilike('title', cleanTitle)
             .maybeSingle();
 
+        if (dupErr) {
+            return NextResponse.json({ error: 'Erreur lors de la vérification des doublons.' }, { status: 500 });
+        }
+
         if (duplicateTask) {
-            await logSystemEvent('WARN', 'DUPLICATE_TASK_PREVENTED', `Doublon bloqué: "${cleanTitle}"`, actorRole);
+            await logSystemEvent('WARN', 'DUPLICATE_TASK_PREVENTED', `Doublon bloqué: "${cleanTitle}"`, actor.role);
             return NextResponse.json({ error: `Une tâche similaire ("${duplicateTask.title}") existe déjà sur cette journée.` }, { status: 409 });
         }
 
         const prefix = techUser.role === 'TECH_GENIE_CIVIL' ? 'GC' : 'STD';
-        const taskCode = `TSK-${prefix}-${Math.floor(100 + Math.random() * 900)}`;
 
-        const { data: createdTask, error: insErr } = await supabaseAdmin
-            .from('tasks')
-            .insert({
-                task_code: taskCode,
-                daily_report_id: report.id,
-                assigned_to: techUser.id,
-                title: cleanTitle,
-                period: targetPeriod,
-                status: 'ASSIGNED',
-                idempotency_key: idempotencyKey || null,
-            })
-            .select()
-            .single();
+        let createdTask = null;
+        let lastError: string | null = null;
 
-        if (insErr) {
-            await logSystemEvent('ERROR', 'TASK_CREATE_DB_ERROR', insErr.message, actorRole);
-            return NextResponse.json({ error: insErr.message }, { status: 500 });
+        for (let attempt = 0; attempt < 3; attempt++) {
+            const suffix = randomBytes(2).toString('hex').toUpperCase();
+            const taskCode = `TSK-${prefix}-${suffix}`;
+
+            const { data, error: insErr } = await supabaseAdmin
+                .from('tasks')
+                .insert({
+                    task_code: taskCode,
+                    daily_report_id: report.id,
+                    assigned_to: techUser.id,
+                    title: cleanTitle,
+                    period: targetPeriod,
+                    status: 'ASSIGNED',
+                    idempotency_key: idempotencyKey || null,
+                })
+                .select()
+                .single();
+
+            if (!insErr && data) {
+                createdTask = data;
+                break;
+            }
+
+            if (insErr?.code === '23505') {
+                const errText = `${insErr.message || ''} ${insErr.details || ''}`.toLowerCase();
+
+                if (errText.includes('idempotency_key') && idempotencyKey) {
+                    const { data: existingByKey, error: fetchErr } = await supabaseAdmin
+                        .from('tasks')
+                        .select('*')
+                        .eq('idempotency_key', idempotencyKey)
+                        .maybeSingle();
+
+                    if (fetchErr || !existingByKey) {
+                        return NextResponse.json({ error: 'Conflit d’idempotence lors de la création.' }, { status: 409 });
+                    }
+                    if (existingByKey.assigned_to !== techUser.id) {
+                        return NextResponse.json({ error: 'Clé d’idempotence déjà utilisée par un autre technicien.' }, { status: 409 });
+                    }
+                    return NextResponse.json({ task: existingByKey, idempotentReplay: true }, { status: 200 });
+                }
+
+                if (errText.includes('task_code')) {
+                    lastError = insErr.message;
+                    continue;
+                }
+
+                await logSystemEvent('WARN', 'TASK_UNIQUE_CONFLICT', insErr.message, actor.role);
+                return NextResponse.json({ error: 'Conflit de données lors de la création de la tâche.' }, { status: 409 });
+            }
+
+            await logSystemEvent('ERROR', 'TASK_CREATE_DB_ERROR', insErr?.message || 'Unknown error', actor.role);
+            return NextResponse.json({ error: 'Erreur lors de la création de la tâche.' }, { status: 500 });
         }
 
-        await logSystemEvent('INFO', 'TASK_CREATED', `Tâche ${taskCode} créée: "${cleanTitle}" (${targetPeriod})`, actorRole || techUser.role);
+        if (!createdTask) {
+            await logSystemEvent('ERROR', 'TASK_CODE_COLLISION', lastError || 'Max retries exceeded', actor.role);
+            return NextResponse.json({ error: 'Impossible de générer un code de tâche unique.' }, { status: 500 });
+        }
+
+        await logSystemEvent('INFO', 'TASK_CREATED', `Tâche ${createdTask.task_code} créée: "${cleanTitle}" (${targetPeriod})`, actor.role);
         return NextResponse.json({ task: createdTask }, { status: 201 });
     } catch (err: unknown) {
         const message = err instanceof Error ? err.message : 'Erreur création tâche';
         await logSystemEvent('ERROR', 'POST_TASK_EXCEPTION', message);
-        return NextResponse.json({ error: message }, { status: 500 });
+        return NextResponse.json({ error: 'Erreur serveur lors de la création de la tâche.' }, { status: 500 });
     }
 }
