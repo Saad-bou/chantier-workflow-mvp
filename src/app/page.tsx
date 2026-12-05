@@ -48,6 +48,7 @@ export default function ChantierWorkflowPage() {
   const [toast, setToast] = useState<ToastMessage | null>(null);
   const [resetModalOpen, setResetModalOpen] = useState<boolean>(false);
   const [rejectTarget, setRejectTarget] = useState<TaskItem | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<TaskItem | null>(null);
 
   const showToast = useCallback((type: ToastMessage['type'], text: string) => {
     setToast({ id: uuidv4(), type, text });
@@ -208,6 +209,58 @@ export default function ChantierWorkflowPage() {
       showToast('err', 'Erreur réseau lors de la création.');
     } finally {
       setBusyId(null);
+    }
+  };
+
+  const handleEditTask = async (
+    taskId: string,
+    title: string,
+    period: 'AVANT_PAUSE' | 'APRES_PAUSE'
+  ) => {
+    setBusyId(taskId);
+    setToast(null);
+    try {
+      const res = await fetch('/api/tasks', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', 'x-demo-role': activeRole },
+        body: JSON.stringify({ taskId, title, period }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        showToast('err', data.error || 'Erreur modification tâche.');
+      } else {
+        showToast('ok', `Tâche ${data.task?.task_code || ''} modifiée.`);
+        await loadState();
+      }
+    } catch {
+      showToast('err', 'Erreur réseau lors de la modification.');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleConfirmDeleteTask = async () => {
+    if (!deleteTarget) return;
+    setBusyId(deleteTarget.id);
+    setToast(null);
+    try {
+      const res = await fetch('/api/tasks', {
+        method: 'DELETE',
+        headers: { 'Content-Type': 'application/json', 'x-demo-role': activeRole },
+        body: JSON.stringify({ taskId: deleteTarget.id }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        showToast('err', data.error || 'Erreur suppression tâche.');
+      } else {
+        showToast('ok', `Tâche ${deleteTarget.task_code} supprimée.`);
+        await loadState();
+      }
+    } catch {
+      showToast('err', 'Erreur réseau lors de la suppression.');
+    } finally {
+      setBusyId(null);
+      setDeleteTarget(null);
     }
   };
 
@@ -413,6 +466,8 @@ export default function ChantierWorkflowPage() {
                 onNewTitleChange={setNewTitle}
                 onNewPeriodChange={setNewPeriod}
                 onCreateTask={handleCreateTask}
+                onEditTask={handleEditTask}
+                onRequestDeleteTask={(task) => setDeleteTarget(task)}
                 onSessionAction={handleSessionAction}
                 getLiveTaskSeconds={getLiveTaskSeconds}
               />
@@ -483,6 +538,16 @@ export default function ChantierWorkflowPage() {
           }
         }}
         onCancel={() => setRejectTarget(null)}
+      />
+
+      <ConfirmModal
+        open={Boolean(deleteTarget)}
+        title={`Supprimer la tâche ${deleteTarget?.task_code || ''} ?`}
+        description={`Voulez-vous supprimer "${deleteTarget?.title || ''}" ? Cette action est possible uniquement avant le démarrage du chronomètre.`}
+        confirmLabel="Supprimer"
+        busy={Boolean(deleteTarget && busyId === deleteTarget.id)}
+        onConfirm={() => void handleConfirmDeleteTask()}
+        onCancel={() => setDeleteTarget(null)}
       />
     </div>
   );

@@ -17,12 +17,11 @@ interface ToastProps {
 export function Toast({ toast, onDismiss }: ToastProps) {
   useEffect(() => {
     if (!toast) return;
-    if (toast.type === 'ok' || toast.type === 'info') {
-      const timer = setTimeout(() => {
-        onDismiss();
-      }, 4000);
-      return () => clearTimeout(timer);
-    }
+    const delay = toast.type === 'err' || toast.type === 'warn' ? 6000 : 4000;
+    const timer = setTimeout(() => {
+      onDismiss();
+    }, delay);
+    return () => clearTimeout(timer);
   }, [toast, onDismiss]);
 
   if (!toast) return null;

@@ -224,3 +224,118 @@ export async function POST(req: NextRequest) {
         return NextResponse.json({ error: 'Erreur serveur lors de la création de la tâche.' }, { status: 500 });
     }
 }
+
+export async function PATCH(req: NextRequest) {
+    try {
+        const actor = await getVerifiedDemoActor(req);
+        if (!['TECH_STANDARD', 'TECH_GENIE_CIVIL', 'ADMIN'].includes(actor.role)) {
+            return NextResponse.json({ error: 'Action réservée aux techniciens.' }, { status: 403 });
+        }
+
+        const body = await req.json();
+        const { taskId, title, period } = body;
+
+        if (!taskId || !title || typeof title !== 'string' || title.trim().length < 3) {
+            return NextResponse.json({ error: 'Paramètres invalides (titre min. 3 caractères).' }, { status: 400 });
+        }
+
+        const { data: task, error: tErr } = await supabaseAdmin
+            .from('tasks')
+            .select('*')
+            .eq('id', taskId)
+            .maybeSingle();
+
+        if (tErr) return NextResponse.json({ error: 'Erreur lors de la récupération de la tâche.' }, { status: 500 });
+        if (!task) return NextResponse.json({ error: 'Tâche introuvable.' }, { status: 404 });
+
+        if (actor.role !== 'ADMIN' && actor.user && task.assigned_to !== actor.user.id) {
+            return NextResponse.json({ error: 'Vous ne pouvez modifier que vos propres tâches.' }, { status: 403 });
+        }
+
+        if (task.status !== 'ASSIGNED') {
+            return NextResponse.json(
+                { error: 'Seules les tâches non démarrées (ASSIGNED) peuvent être modifiées.' },
+                { status: 409 }
+            );
+        }
+
+        const cleanTitle = title.trim();
+        const targetPeriod = period === 'APRES_PAUSE' ? 'APRES_PAUSE' : 'AVANT_PAUSE';
+
+        const { data: duplicateTask } = await supabaseAdmin
+            .from('tasks')
+            .select('id, title')
+            .eq('daily_report_id', task.daily_report_id)
+            .ilike('title', cleanTitle)
+            .neq('id', task.id)
+            .maybeSingle();
+
+        if (duplicateTask) {
+            return NextResponse.json(
+                { error: `Une tâche similaire ("${duplicateTask.title}") existe déjà sur cette journée.` },
+                { status: 409 }
+            );
+        }
+
+        const { data: updated, error: updErr } = await supabaseAdmin
+            .from('tasks')
+            .update({ title: cleanTitle, period: targetPeriod, updated_at: new Date().toISOString() })
+            .eq('id', task.id)
+            .select()
+            .single();
+
+        if (updErr) {
+            return NextResponse.json({ error: 'Erreur lors de la modification de la tâche.' }, { status: 500 });
+        }
+
+        await logSystemEvent('INFO', 'TASK_UPDATED', `Tâche ${task.task_code} modifiée: "${cleanTitle}" (${targetPeriod})`, actor.role);
+        return NextResponse.json({ task: updated });
+    } catch {
+        return NextResponse.json({ error: 'Erreur serveur lors de la modification.' }, { status: 500 });
+    }
+}
+
+export async function DELETE(req: NextRequest) {
+    try {
+        const actor = await getVerifiedDemoActor(req);
+        if (!['TECH_STANDARD', 'TECH_GENIE_CIVIL', 'ADMIN'].includes(actor.role)) {
+            return NextResponse.json({ error: 'Action réservée aux techniciens.' }, { status: 403 });
+        }
+
+        const body = await req.json();
+        const { taskId } = body;
+        if (!taskId) {
+            return NextResponse.json({ error: 'Identifiant de tâche manquant.' }, { status: 400 });
+        }
+
+        const { data: task, error: tErr } = await supabaseAdmin
+            .from('tasks')
+            .select('*')
+            .eq('id', taskId)
+            .maybeSingle();
+
+        if (tErr) return NextResponse.json({ error: 'Erreur lors de la récupération de la tâche.' }, { status: 500 });
+        if (!task) return NextResponse.json({ error: 'Tâche introuvable.' }, { status: 404 });
+
+        if (actor.role !== 'ADMIN' && actor.user && task.assigned_to !== actor.user.id) {
+            return NextResponse.json({ error: 'Vous ne pouvez supprimer que vos propres tâches.' }, { status: 403 });
+        }
+
+        if (task.status !== 'ASSIGNED') {
+            return NextResponse.json(
+                { error: 'Seules les tâches non démarrées (ASSIGNED) peuvent être supprimées.' },
+                { status: 409 }
+            );
+        }
+
+        const { error: delErr } = await supabaseAdmin.from('tasks').delete().eq('id', task.id);
+        if (delErr) {
+            return NextResponse.json({ error: 'Erreur lors de la suppression de la tâche.' }, { status: 500 });
+        }
+
+        await logSystemEvent('INFO', 'TASK_DELETED', `Tâche ${task.task_code} supprimée avant démarrage.`, actor.role);
+        return NextResponse.json({ ok: true });
+    } catch {
+        return NextResponse.json({ error: 'Erreur serveur lors de la suppression.' }, { status: 500 });
+    }
+}

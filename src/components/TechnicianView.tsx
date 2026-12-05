@@ -1,7 +1,7 @@
 'use client';
 
-import React from 'react';
-import { AlertTriangle, Clock, Pause, Play, Plus, SquareCheck } from 'lucide-react';
+import React, { useState } from 'react';
+import { AlertTriangle, Clock, Pause, Pencil, Play, Plus, SquareCheck, Trash2 } from 'lucide-react';
 import {
   DailyReport,
   formatDuration,
@@ -21,6 +21,8 @@ interface TechnicianViewProps {
   onNewTitleChange: (val: string) => void;
   onNewPeriodChange: (val: 'AVANT_PAUSE' | 'APRES_PAUSE') => void;
   onCreateTask: (e: React.FormEvent) => void;
+  onEditTask: (taskId: string, title: string, period: 'AVANT_PAUSE' | 'APRES_PAUSE') => Promise<void>;
+  onRequestDeleteTask: (task: TaskItem) => void;
   onSessionAction: (taskId: string, action: 'START' | 'PAUSE' | 'RESUME' | 'FINISH') => void;
   getLiveTaskSeconds: (task: TaskItem) => { work: number; pause: number };
 }
@@ -35,12 +37,31 @@ export function TechnicianView({
   onNewTitleChange,
   onNewPeriodChange,
   onCreateTask,
+  onEditTask,
+  onRequestDeleteTask,
   onSessionAction,
   getLiveTaskSeconds,
 }: TechnicianViewProps) {
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [editTitle, setEditTitle] = useState<string>('');
+  const [editPeriod, setEditPeriod] = useState<'AVANT_PAUSE' | 'APRES_PAUSE'>('AVANT_PAUSE');
   const isApproved = report?.status === 'APPROVED';
   const repBadge = report ? reportBadge(report.status) : null;
   const activeTask = tasks.find((t) => t.status === 'IN_PROGRESS');
+
+  const statusPriority: Record<TaskItem['status'], number> = {
+    IN_PROGRESS: 0,
+    PAUSED: 1,
+    CORRECTION_REQUESTED: 2,
+    ASSIGNED: 3,
+    SUBMITTED: 4,
+    VALIDATED: 5,
+    REJECTED: 6,
+  };
+
+  const sortedTasks = [...tasks].sort(
+    (a, b) => statusPriority[a.status] - statusPriority[b.status]
+  );
 
   const renderTaskCard = (task: TaskItem) => {
     const badge = statusBadge(task.status);
@@ -118,6 +139,33 @@ export function TechnicianView({
               </button>
             )}
 
+            {task.status === 'ASSIGNED' && editingId !== task.id && (
+              <>
+                <button
+                  type="button"
+                  disabled={isBusy}
+                  onClick={() => {
+                    setEditingId(task.id);
+                    setEditTitle(task.title);
+                    setEditPeriod(task.period);
+                  }}
+                  className="inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                >
+                  <Pencil className="h-4 w-4" />
+                  Modifier
+                </button>
+                <button
+                  type="button"
+                  disabled={isBusy}
+                  onClick={() => onRequestDeleteTask(task)}
+                  className="inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-sm font-medium text-rose-700 hover:bg-rose-100 disabled:opacity-50"
+                >
+                  <Trash2 className="h-4 w-4" />
+                  Supprimer
+                </button>
+              </>
+            )}
+
           {task.status === 'IN_PROGRESS' && (
             <>
               <button
@@ -169,6 +217,43 @@ export function TechnicianView({
               La tâche {activeTask.task_code} est déjà en cours. Mettez-la en pause ou terminez-la avant d’en démarrer une autre.
             </p>
           )}
+          {editingId === task.id && task.status === 'ASSIGNED' && (
+            <div className="mt-2 flex flex-col gap-2 rounded-lg border border-slate-200 bg-slate-50 p-3 sm:flex-row">
+              <input
+                type="text"
+                value={editTitle}
+                onChange={(e) => setEditTitle(e.target.value)}
+                className="min-h-[44px] flex-1 rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900"
+              />
+              <select
+                value={editPeriod}
+                onChange={(e) => setEditPeriod(e.target.value as 'AVANT_PAUSE' | 'APRES_PAUSE')}
+                className="min-h-[44px] rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-700"
+              >
+                <option value="AVANT_PAUSE">Avant pause</option>
+                <option value="APRES_PAUSE">Après pause</option>
+              </select>
+              <button
+                type="button"
+                disabled={isBusy || editTitle.trim().length < 3}
+                onClick={async () => {
+                  await onEditTask(task.id, editTitle.trim(), editPeriod);
+                  setEditingId(null);
+                }}
+                className="min-h-[44px] rounded-lg bg-slate-900 px-4 py-2 text-sm font-medium text-white hover:bg-slate-800 disabled:opacity-50"
+              >
+                Enregistrer
+              </button>
+              <button
+                type="button"
+                disabled={isBusy}
+                onClick={() => setEditingId(null)}
+                className="min-h-[44px] rounded-lg border border-slate-200 bg-white px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-100"
+              >
+                Annuler
+              </button>
+            </div>
+          )}
         </div>
       </div>
     );
@@ -193,8 +278,10 @@ export function TechnicianView({
         )}
       </div>
 
-      {/* R2 correction banner */}
-      {report?.status === 'CORRECTION_REQUESTED' && report.r2_comment && (
+      {/* R2 correction banner (only while report is in CORRECTION_REQUESTED and technician still has tasks to fix) */}
+      {report?.status === 'CORRECTION_REQUESTED' &&
+        report.r2_comment &&
+        tasks.some((t) => t.status === 'CORRECTION_REQUESTED') && (
         <div className="flex items-start gap-2.5 rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-900">
           <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-amber-600" />
           <div className="min-w-0">
@@ -246,12 +333,12 @@ export function TechnicianView({
 
       {/* Task list */}
       <div className="space-y-3">
-        {tasks.length === 0 ? (
+        {sortedTasks.length === 0 ? (
           <div className="rounded-xl border border-dashed border-slate-200 bg-white p-8 text-center text-sm text-slate-500">
             Aucune tâche enregistrée pour le moment.
           </div>
         ) : (
-          tasks.map(renderTaskCard)
+          sortedTasks.map(renderTaskCard)
         )}
       </div>
     </div>
